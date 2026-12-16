@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"k8f/core"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -19,31 +21,112 @@ import (
 	"gopkg.in/ini.v1"
 )
 
+type profileValidationError struct {
+	name string
+	err  error
+}
+
 // to check if the profile is valid or not we need to load the []AwsProfiles and check if the profile is a Assume role or credentials, and do a simple call to aws to validate it works
-func validateCredentials(creds []AwsProfiles) (string, error) {
+func validateCredentials(creds []AwsProfiles, preErrors map[string]error, stsCheck func(AwsProfiles) error) []profileValidationError {
 	log.Info("Validating AWS Credentials")
+	var validationErrors []profileValidationError
 	for _, profile := range creds {
-		var svc *sts.Client
-		var conf aws.Config
-		var err error
-		conf, err = config.LoadDefaultConfig(context.TODO(), config.WithSharedConfigProfile(profile.Name))
-		if err != nil {
-			return profile.Name, err
+		if preErr, exists := preErrors[profile.Name]; exists && preErr != nil {
+			validationErrors = append(validationErrors, profileValidationError{name: profile.Name, err: preErr})
+			continue
 		}
-		if profile.IsRole {
-			conf.Credentials = stsAssumeRole(profile)
-			svc = sts.NewFromConfig(conf)
-		} else {
-			svc = sts.NewFromConfig(conf)
-		}
-		var input *sts.GetCallerIdentityInput = &sts.GetCallerIdentityInput{}
-		_, err = svc.GetCallerIdentity(context.Background(), input)
-		if err != nil {
-			return profile.Name, err
+		if err := stsCheck(profile); err != nil {
+			validationErrors = append(validationErrors, profileValidationError{name: profile.Name, err: err})
 		}
 	}
-	log.Info("AWS Credentials Validated")
-	return "", nil
+	if len(validationErrors) == 0 {
+		log.Info("AWS Credentials Validated")
+	}
+	return validationErrors
+}
+
+func defaultStsCheck(profile AwsProfiles) error {
+	var svc *sts.Client
+	conf, err := config.LoadDefaultConfig(context.TODO(), config.WithSharedConfigProfile(profile.Name))
+	if err != nil {
+		return err
+	}
+	if profile.IsRole {
+		creds, err := stsAssumeRoleWithError(profile)
+		if err != nil {
+			return err
+		}
+		conf.Credentials = creds
+	}
+	svc = sts.NewFromConfig(conf)
+	_, err = svc.GetCallerIdentity(context.Background(), &sts.GetCallerIdentityInput{})
+	return err
+}
+
+func validateProfileSection(section *ini.Section) error {
+	hasAccessKey := section.HasKey("aws_access_key_id")
+	hasSecretKey := section.HasKey("aws_secret_access_key")
+	hasSessionToken := section.HasKey("aws_session_token")
+
+	accessKey := ""
+	if hasAccessKey {
+		accessKey = strings.TrimSpace(section.Key("aws_access_key_id").String())
+	}
+	secretKey := ""
+	if hasSecretKey {
+		secretKey = strings.TrimSpace(section.Key("aws_secret_access_key").String())
+	}
+	sessionToken := ""
+	if hasSessionToken {
+		sessionToken = strings.TrimSpace(section.Key("aws_session_token").String())
+	}
+
+	if hasSessionToken {
+		if sessionToken == "" {
+			return errors.New("empty aws_session_token")
+		}
+		if !hasAccessKey || accessKey == "" || !hasSecretKey || secretKey == "" {
+			return errors.New("incomplete temporary credentials: missing aws_access_key_id or aws_secret_access_key")
+		}
+	}
+
+	if hasAccessKey || hasSecretKey {
+		if !hasAccessKey || accessKey == "" || !hasSecretKey || secretKey == "" {
+			return errors.New("incomplete credentials: missing aws_access_key_id or aws_secret_access_key")
+		}
+		if strings.HasPrefix(accessKey, "ASIA") && (!hasSessionToken || sessionToken == "") {
+			return errors.New("incomplete temporary credentials: missing aws_session_token for ASIA access key")
+		}
+	}
+
+	for _, expKey := range []string{"aws_session_expiration", "expiration", "x_security_token_expires"} {
+		if section.HasKey(expKey) {
+			expStr := strings.TrimSpace(section.Key(expKey).String())
+			if expStr != "" {
+				if expTime, ok := parseExpirationTime(expStr); ok && time.Now().After(expTime) {
+					return fmt.Errorf("temporary session expired at %s", expStr)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func parseExpirationTime(value string) (time.Time, bool) {
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02T15:04:05Z0700",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, value); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // https://docs.aws.amazon.com/sdk-for-go/api/aws/credentials/stscreds/#:~:text=or%20service%20clients.-,Assume%20Role,-To%20assume%20an
@@ -224,8 +307,16 @@ func printOutResult(reg string, latest string, profile AwsProfiles, addons *eks.
 }
 
 func (c CommandOptions) GetLocalAwsProfiles() []AwsProfiles {
+	return c.getLocalAwsProfilesFromFiles(
+		[]string{config.DefaultSharedConfigFilename(), config.DefaultSharedCredentialsFilename()},
+		defaultStsCheck,
+	)
+}
+
+func (c CommandOptions) getLocalAwsProfilesFromFiles(files []string, stsCheck func(AwsProfiles) error) []AwsProfiles {
 	var arr []AwsProfiles
-	mergeconf, err := core.MergeINIFiles([]string{config.DefaultSharedConfigFilename(), config.DefaultSharedCredentialsFilename()})
+	preErrors := make(map[string]error)
+	mergeconf, err := core.MergeINIFiles(files)
 	core.FailOnError(err, "failed to merge INI")
 	creds, err := ini.Load(mergeconf)
 	core.FailOnError(err, "Failed to load profile from creds")
@@ -233,8 +324,14 @@ func (c CommandOptions) GetLocalAwsProfiles() []AwsProfiles {
 		if len(p.Keys()) != 0 {
 			profileName := removeString("profile", p.Name())
 			_, isInArray := XinAwsProfiles(profileName, arr)
+			if isInArray {
+				continue
+			}
+			if secErr := validateProfileSection(p); secErr != nil {
+				preErrors[profileName] = secErr
+			}
 			kbool, karn := checkIfItsAssumeRole(p.Keys())
-			if kbool && !isInArray {
+			if kbool {
 				arr = append(arr, AwsProfiles{Name: profileName, IsRole: true, Arn: karn, ConfProfile: p.Name()})
 			} else {
 				arr = append(arr, AwsProfiles{Name: profileName, IsRole: false, ConfProfile: p.Name()})
@@ -242,28 +339,34 @@ func (c CommandOptions) GetLocalAwsProfiles() []AwsProfiles {
 		}
 	}
 	// add a if statement to check if to fail on validation error or not
-	fultyProfile, err := validateCredentials(arr)
-	arr = c.finalizeValidation(arr, fultyProfile, err)
+	validationErrors := validateCredentials(arr, preErrors, stsCheck)
+	arr = c.finalizeValidation(arr, validationErrors)
 	kJson, _ := json.Marshal(arr)
 	log.Debugf("profile in use: %s", string(kJson))
 	return (arr) // Create JSON string response
 }
 
-func (c CommandOptions) finalizeValidation(arr []AwsProfiles, fultyProfile string, err error) []AwsProfiles {
+func (c CommandOptions) finalizeValidation(arr []AwsProfiles, validationErrors []profileValidationError) []AwsProfiles {
+	if len(validationErrors) == 0 {
+		return arr
+	}
 	if c.Validate {
-		core.FailOnError(err, credentialsValidationError+fultyProfile)
-	} else {
-		if err != nil {
-			log.Error(credentialsValidationError + fultyProfile)
-			for i, v := range arr {
-				if v.Name == fultyProfile {
-					arr = append(arr[:i], arr[i+1:]...)
-				}
-			}
-			log.Warn(fultyProfile + " was removed from the list of profiles")
+		core.FailOnError(validationErrors[0].err, credentialsValidationError+validationErrors[0].name)
+		return arr
+	}
+	invalid := make(map[string]bool, len(validationErrors))
+	for _, ve := range validationErrors {
+		log.Error(credentialsValidationError + ve.name)
+		log.Warn(ve.name + " was removed from the list of profiles")
+		invalid[ve.name] = true
+	}
+	filtered := make([]AwsProfiles, 0, len(arr))
+	for _, v := range arr {
+		if !invalid[v.Name] {
+			filtered = append(filtered, v)
 		}
 	}
-	return arr
+	return filtered
 }
 
 // Connect Logic
@@ -411,6 +514,9 @@ func (c CommandOptions) GetSingleAWSCluster(clusterToFind string) Cluster {
 	//get Profiles//search this name in account
 	var f Cluster
 	profiles := c.GetLocalAwsProfiles()
+	if len(profiles) == 0 {
+		core.FailOnError(errors.New("no profiles to run with"), "process failed with Error")
+	}
 	c0 := make(chan Cluster)
 	// search each profile
 	for _, profile := range profiles {
@@ -451,6 +557,11 @@ func (c CommandOptions) getAwsClusters(c0 chan Cluster, profile AwsProfiles, clu
 }
 
 func checkIfItsAssumeRole(keys []*ini.Key) (bool, string) {
+	for _, a := range keys {
+		if strings.EqualFold(a.Name(), "aws_session_token") && strings.TrimSpace(a.String()) != "" {
+			return false, ""
+		}
+	}
 	var ARNRegexp = regexp.MustCompile(`^arn:(\w|-)*:iam::\d+:role\/?(\w+|-|\/|\.)*$`)
 	for _, a := range keys {
 		if ARNRegexp.MatchString(a.String()) {
@@ -461,21 +572,29 @@ func checkIfItsAssumeRole(keys []*ini.Key) (bool, string) {
 	return false, ""
 }
 
-func stsAssumeRole(awsProfile AwsProfiles) *aws.CredentialsCache {
+func stsAssumeRoleWithError(awsProfile AwsProfiles) (*aws.CredentialsCache, error) {
 	roleSession := "default"
 	conf, err := config.LoadDefaultConfig(context.TODO(),
 		config.WithRegion("us-east-1"),
 		config.WithSharedConfigProfile(roleSession))
-	core.FailOnError(err, awsErrorMessage)
+	if err != nil {
+		return nil, err
+	}
 	appCreds := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(conf), awsProfile.Arn)
 	creds := aws.NewCredentialsCache(appCreds)
 	log.Debugf("Succsefully triggered stsAssumeRole for %s", awsProfile.Name)
+	return creds, nil
+}
+
+func stsAssumeRole(awsProfile AwsProfiles) *aws.CredentialsCache {
+	creds, err := stsAssumeRoleWithError(awsProfile)
+	core.FailOnError(err, awsErrorMessage)
 	return creds
 }
 
 func XinAwsProfiles(x string, y []AwsProfiles) (int, bool) {
 	for t := range y {
-		if strings.Contains(y[t].ConfProfile, x) {
+		if y[t].Name == x || y[t].ConfProfile == x {
 			log.Debugf("profile %s is the %x in list", x, t)
 			return t, true
 		}
@@ -484,14 +603,10 @@ func XinAwsProfiles(x string, y []AwsProfiles) (int, bool) {
 }
 
 func removeString(word, arn string) string {
-	if !strings.Contains("default", arn) && strings.Contains(arn, word) {
+	prefix := word + " "
+	if strings.HasPrefix(arn, prefix) {
 		log.Debugf("Cutting %s from %s", word, arn)
-		split := strings.Split(arn, " ")
-		log.Debugf("length is %x and the profile name will be: %s", len(split), split[1])
-		return split[1]
-	} else if strings.Contains(word, arn) {
-		return ""
-	} else {
-		return arn
+		return strings.TrimPrefix(arn, prefix)
 	}
+	return arn
 }
